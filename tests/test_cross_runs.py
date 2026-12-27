@@ -328,6 +328,53 @@ class MultiProviderTests(CrossRunCase):
         self.assertEqual(codex["subagents"][0]["crossLink"]["callerId"], CLAUDE_ID)
 
 
+class LateLaunchTests(CrossRunCase):
+    """One background command waits for something else first, then starts the CLI minutes later."""
+
+    DELAY = 337
+
+    def launch(self, log: Path, prompt: str = "Audit the parser module") -> str:
+        return (f"for i in $(seq 40); do test -f ready && break; sleep 10; done\n"
+                f"codex exec -C '{self.repo.as_posix()}' '{prompt}' > '{log.as_posix()}' 2>&1")
+
+    def test_log_id_links_a_late_start(self) -> None:
+        log = self.root / "codex.log"
+        log.write_text(CODEX_BANNER.format(CODEX_ID), encoding="utf-8")
+        self.write_claude(CLAUDE_ID, [(10, self.launch(log), "running in background")], cwd=self.other)
+        self.write_codex(CODEX_ID, 10 + self.DELAY, prompt="Something the title does not share")
+        edge = self.only_edge(self.snapshot())
+        self.assert_edge(edge, ("claude", CLAUDE_ID), ("codex", CODEX_ID))
+        self.assertEqual((edge["matchSignal"], edge["confidence"]), ("log_id", 85))
+
+    def test_cwd_and_prompt_link_a_late_start_without_a_log(self) -> None:
+        self.write_claude(CLAUDE_ID, [(10, self.launch(self.root / "gone.log"), "background")], cwd=self.other)
+        self.write_codex(CODEX_ID, 10 + self.DELAY, prompt="Audit the parser module")
+        edge = self.only_edge(self.snapshot())
+        self.assertEqual((edge["matchSignal"], edge["confidence"]), ("cwd+prompt", 74))
+
+    def test_a_late_session_needs_more_than_the_same_folder_or_prompt(self) -> None:
+        self.write_claude(CLAUDE_ID, [(10, self.launch(self.root / "gone.log"), "background")], cwd=self.other)
+        self.write_codex(CODEX_ID, 10 + self.DELAY, prompt="Tune the database indexes")
+        self.write_codex(CODEX_ID_2, 10 + self.DELAY, cwd=self.other, prompt="Audit the parser module")
+        self.assertEqual(self.snapshot()["crossRuns"], [])
+
+    def test_a_reused_log_does_not_replace_the_session_that_was_launched(self) -> None:
+        log = self.root / "codex.log"
+        log.write_text(CODEX_BANNER.format(CODEX_ID_2), encoding="utf-8")  # overwritten from a terminal later
+        self.write_claude(CLAUDE_ID, [(10, self.launch(log), "background")], cwd=self.other)
+        self.write_codex(CODEX_ID, 12, prompt="Audit the parser module")
+        self.write_codex(CODEX_ID_2, 1200, cwd=self.other, prompt="Tune the database indexes")
+        self.assert_edge(self.only_edge(self.snapshot()), ("claude", CLAUDE_ID), ("codex", CODEX_ID))
+
+    def test_a_start_after_the_limit_is_not_linked(self) -> None:
+        self.t0 -= 7200
+        log = self.root / "codex.log"
+        log.write_text(CODEX_BANNER.format(CODEX_ID), encoding="utf-8")
+        self.write_claude(CLAUDE_ID, [(10, self.launch(log), "background")], cwd=self.other)
+        self.write_codex(CODEX_ID, 10 + server._CROSS_LATE_AFTER + 60, prompt="Audit the parser module")
+        self.assertEqual(self.snapshot()["crossRuns"], [])
+
+
 class FalsePositiveTests(CrossRunCase):
     def test_concurrent_unrelated_sessions(self) -> None:
         self.write_antigravity(AG_ID, [(10, "git status", "clean")])

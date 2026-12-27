@@ -694,6 +694,8 @@ _CROSS_LOG_CACHE: dict[tuple[str, int, int], str] = {}
 _CROSS_MAX_COMMAND = 65536
 _CROSS_WINDOW_BEFORE = 5.0
 _CROSS_WINDOW_AFTER = 180.0
+# One command may wait (a build, a sleep) before it reaches the CLI. Needs its log ID or cwd and prompt.
+_CROSS_LATE_AFTER = 3600.0
 
 
 def register_provider_cross_spec(spec: ProviderCrossSpec) -> ProviderCrossSpec:
@@ -1937,27 +1939,30 @@ def _match_cross_edges(nodes: dict[tuple[str, str], _CrossNode], specs: dict[str
             spec = specs.get(inv.provider)
             active = [c for c in by_provider.get(inv.provider, ())
                       if inv.epoch <= 0.0 or (c.updated + 60.0 >= inv.epoch
-                                              and c.started <= inv.epoch + _CROSS_WINDOW_AFTER)]
+                                              and c.started <= inv.epoch + _CROSS_LATE_AFTER)]
             if not spec or not active:
                 continue
             for path in inv.log_paths:
                 for _, sid in _read_log_spawn_ids(path, [spec]):
                     hit = owner.get((inv.provider, sid))
                     if hit and hit[0] in active:
-                        propose(node, member, hit[0], 95, "log_id", inv.epoch, True, inv)
+                        # A late session may have reused the log, so a close cwd+prompt match goes first.
+                        late = hit[0].started > inv.epoch + _CROSS_WINDOW_AFTER > _CROSS_WINDOW_AFTER
+                        propose(node, member, hit[0], 85 if late else 95, "log_id", inv.epoch, True, inv)
             cwd = _cross_path_key(inv.cwd)
             prompt = None
             for callee in active:
-                if not in_window(callee, inv.epoch):
+                same_cwd = bool(cwd) and cwd == callee.cwd
+                close = in_window(callee, inv.epoch)
+                if not close and not (same_cwd and 0.0 < inv.epoch < callee.started):
                     continue
                 if prompt is None:
                     prompt = inv.prompt or _safe_log_head(inv.prompt_path)
-                same_cwd = bool(cwd) and cwd == callee.cwd
                 same_prompt = _prompt_matches(prompt, callee.conv)
-                if not (same_cwd or same_prompt):
+                if not (same_cwd and same_prompt if not close else same_cwd or same_prompt):
                     continue
                 score = 74 if same_cwd and same_prompt else (65 if same_cwd else 55)
-                score += round(15 * (1 - abs(callee.started - inv.epoch) / _CROSS_WINDOW_AFTER))
+                score += round(15 * max(0.0, 1 - abs(callee.started - inv.epoch) / _CROSS_WINDOW_AFTER))
                 signal = "cwd+prompt" if same_cwd and same_prompt else ("cwd" if same_cwd else "prompt")
                 propose(node, member, callee, score, signal, inv.epoch, True, inv)
 
