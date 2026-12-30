@@ -40,6 +40,7 @@
 
   const nativeFetch = window.fetch.bind(window);
   const NativeEventSource = window.EventSource;
+  let stopped = false;
   let lastRange = "7d";
   let switchSeq = 0;
   let lastSnapshotPromise = Promise.resolve(null);
@@ -184,6 +185,9 @@
   // Wrap window.fetch to multiplex relative theme API calls onto activeProvider.
   window.fetch = function bridgedFetch(input, init) {
     const urlObj = parseRelativeUrl(input);
+    if ((stopped || window.__TM_UNINSTALLED__) && urlObj && urlObj.pathname.startsWith("/api/")) {
+      return Promise.reject(new Error("Application uninstalled"));
+    }
     if (!shouldMultiplex(urlObj)) return nativeFetch(input, init);
 
     updateLastRange(urlObj);
@@ -253,14 +257,33 @@
 
   // Track active theme EventSource instances so setProvider() can push instant snapshots and swap streams.
   const activeStreams = new Set();
+  const directStreams = new Set();
   const hasLiveListener = () => Array.from(activeStreams).some(stream => stream.hasListener());
 
+  function closedEventSourceStub(rawUrl) {
+    return {
+      url: String(rawUrl || ""),
+      readyState: 2,
+      close() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return false; }
+    };
+  }
+
   function createProxyEventSource(rawUrl, config) {
+    if (stopped || window.__TM_UNINSTALLED__) return closedEventSourceStub(rawUrl);
     const parsed = parseRelativeUrl(rawUrl);
     const isEvents = parsed && parsed.pathname === "/api/events";
     const isExplicitProvider = !!(parsed && parsed.searchParams.has("provider"));
     if (!isEvents || isExplicitProvider || typeof NativeEventSource !== "function") {
-      return new NativeEventSource(rawUrl, config);
+      const es = new NativeEventSource(rawUrl, config);
+      directStreams.add(es);
+      const origClose = typeof es.close === "function" ? es.close.bind(es) : null;
+      if (origClose) {
+        es.close = () => { directStreams.delete(es); return origClose(); };
+      }
+      return es;
     }
 
     updateLastRange(parsed);
@@ -374,7 +397,7 @@
     };
 
     function bindReal(provider) {
-      if (closed) return;
+      if (closed || stopped || window.__TM_UNINSTALLED__) return;
       realGen++;
       const gen = realGen;
       if (real) {
@@ -1297,6 +1320,19 @@ border-bottom:1px dotted currentColor;cursor:pointer}
     for (const node of Array.from(tbody.childNodes)) if (node.nodeType === 3) node.remove();
   }
 
+  function stop() {
+    stopped = true;
+    window.__TM_UNINSTALLED__ = true;
+    for (const record of Array.from(activeStreams)) {
+      try { record.proxy.close(); } catch { /* ignore */ }
+    }
+    activeStreams.clear();
+    for (const es of Array.from(directStreams)) {
+      try { es.onopen = es.onmessage = es.onerror = null; es.close(); } catch { /* ignore */ }
+    }
+    directStreams.clear();
+  }
+
   window.TM_DOM = { unchanged, patchRows };
 
   window.__TM_BRIDGE = {
@@ -1307,6 +1343,7 @@ border-bottom:1px dotted currentColor;cursor:pointer}
     codexFreshness,
     sharedAccountLine,
     refreshSnapshot: () => {
+      if (stopped || window.__TM_UNINSTALLED__) return Promise.resolve(null);
       // A paused theme has no stream to push into. Its own refresh button loads one snapshot, as its account actions do.
       if (!hasLiveListener()) document.getElementById("refreshBtn")?.click();
       return pushSnapshotForProvider(activeProvider, switchSeq, false);
@@ -1315,6 +1352,7 @@ border-bottom:1px dotted currentColor;cursor:pointer}
     openNativeDrawer,
     refreshHeadings,
     polishCodexDom,
-    decorateCrossRows
+    decorateCrossRows,
+    stop
   };
 })();

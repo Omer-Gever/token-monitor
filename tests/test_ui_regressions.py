@@ -74,12 +74,12 @@ function splitTop(text, separator) {
   }
   return parts.map(p => p.trim()).filter(Boolean);
 }
-const SIMPLE = /^(?:(\*|[a-z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]|:(not|is)\(|:([a-z-]+))/i;
+const SIMPLE = /^(?:(\*|[a-z][\w-]*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:(\*?=)(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]|:(not|is)\(|:([a-z-]+))/i;
 function matchCompound(el, compound, scope) {
   for (let rest = compound; rest;) {
     const m = SIMPLE.exec(rest);
     if (!m) throw new Error("Unsupported selector: " + compound);
-    let [used, tag, id, cls, attr, v1, v2, v3, fn, pseudo] = m, ok;
+    let [used, tag, id, cls, attr, op, v1, v2, v3, fn, pseudo] = m, ok;
     if (fn) {
       let end = used.length;
       for (let depth = 1; depth; end++) {
@@ -91,7 +91,10 @@ function matchCompound(el, compound, scope) {
     } else if (tag) ok = tag === "*" || tag.toUpperCase() === el.tagName;
     else if (id) ok = el.id === id;
     else if (cls) ok = el.classList.contains(cls);
-    else if (attr) ok = el.hasAttribute(attr) && (v1 ?? v2 ?? v3 ?? el.getAttribute(attr)) === el.getAttribute(attr);
+    else if (attr) {
+      const actual = el.getAttribute(attr), expected = v1 ?? v2 ?? v3;
+      ok = el.hasAttribute(attr) && (expected == null ? true : op === "*=" ? actual.includes(expected) : actual === expected);
+    }
     else if (pseudo === "focus") ok = el.ownerDocument.activeElement === el;
     else if (pseudo === "enabled") ok = !el.disabled;
     else if (pseudo === "scope") ok = el === scope;
@@ -273,14 +276,19 @@ function parseHtml(html, root) {
 class DomDocument extends DomNode {
   constructor(defaultView) {
     super(9, null);
-    Object.assign(this, { defaultView, readyState: "complete", title: "", cookie: "", currentScript: null, focused: null });
+    this._cookie = "";
+    this.cookieWrites = [];
+    Object.assign(this, { defaultView, readyState: "complete", title: "", currentScript: null, focused: null });
     this.documentElement = this.createElement("html");
     this.documentElement.parentNode = this;
     this.head = this.documentElement.appendChild(this.createElement("head"));
     this.body = this.documentElement.appendChild(this.createElement("body"));
   }
+  get cookie() { return this._cookie; }
+  set cookie(value) { this._cookie = String(value); this.cookieWrites.push(String(value)); }
   get activeElement() { return this.focused?.isConnected ? this.focused : this.body; }
   createElement(tag) { return new DomElement(tag, this); }
+  createElementNS(_ns, tag) { return new DomElement(tag, this); }
   createTextNode(text) { return new DomText(text, this); }
   querySelectorAll(selector) {
     const root = this.documentElement;
@@ -317,6 +325,7 @@ function createPage({ html = "", lang = "tr", storage = {}, protocol = "http:" }
   document.body.innerHTML = html;
   const clock = { wall: START, mono: 5000 }, requests = [], streams = [];
   const store = new Map(Object.entries({ ag_lang: lang, ...storage }));
+  const sessionStore = new Map();
   class FakeEventSource {
     constructor(url) { Object.assign(this, { url: String(url), readyState: 1, handlers: [] }); streams.push(this); }
     addEventListener(type, fn) { this.handlers.push([type, fn]); }
@@ -335,8 +344,19 @@ function createPage({ html = "", lang = "tr", storage = {}, protocol = "http:" }
     MutationObserver: class { observe() {} disconnect() {} },
     NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 },
     CSS: { supports: () => false, escape: String }, getComputedStyle: () => style, matchMedia: () => ({ matches: false }),
-    location: { origin: "http://127.0.0.1", protocol, pathname: "/", search: "" }, innerWidth: 1440, innerHeight: 900,
-    localStorage: { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, String(value)) },
+    location: { origin: "http://127.0.0.1", protocol, pathname: "/", search: "", reload: () => { page.reloads++; } }, innerWidth: 1440, innerHeight: 900,
+    localStorage: {
+      getItem: key => store.get(key) ?? null,
+      setItem: (key, value) => store.set(key, String(value)),
+      removeItem: key => store.delete(key),
+      get length() { return store.size; },
+      key: i => [...store.keys()][i] ?? null
+    },
+    sessionStorage: {
+      getItem: key => sessionStore.get(key) ?? null,
+      setItem: (key, value) => sessionStore.set(key, String(value)),
+      removeItem: key => sessionStore.delete(key)
+    },
     fetch: (url, init = {}) => new Promise((resolve, reject) => requests.push({ url: String(url), init, resolve, reject })),
     addEventListener: win.addEventListener.bind(win), removeEventListener: win.removeEventListener.bind(win),
     dispatchEvent: win.dispatchEvent.bind(win), scrollTo() {}
@@ -345,7 +365,7 @@ function createPage({ html = "", lang = "tr", storage = {}, protocol = "http:" }
   vm.createContext(window);
   vm.runInContext("clock => { Date.now = () => clock.wall; }", window)(clock);
   const page = {
-    window, document, clock, requests, streams,
+    window, document, clock, requests, streams, store, sessionStore, cookieWrites: document.cookieWrites, reloads: 0,
     run: (code, filename) => vm.runInContext(code, window, { filename }),
     load: file => page.run(fs.readFileSync(path.join(THEMES, file), "utf8"), file),
     $: selector => document.querySelector(selector),
@@ -1421,6 +1441,324 @@ class ScadaThemeTests(UiScenarioCase):
           const plain = ["5S Kalan: %75.0 | 7G Kalan: %40.0", "5S YÜK:%25 | 7G:%60"];
           assert.deepEqual(diagram("codex", shared), plain);
           assert.deepEqual(diagram("antigravity", {}), plain);
+        """)
+
+
+class UninstallUiTests(UiScenarioCase):
+    INFO = r"""
+          const UNINSTALL_INFO = {
+            ok: true,
+            app_dir: "C:\\Apps\\token-monitor",
+            instance_id: "inst-abc-123",
+            platform: "win32",
+            will_remove: {
+              app_dir: "C:\\Apps\\token-monitor",
+              data_files: ["accounts.json", "turns_history.jsonl", "logs/"],
+              shortcuts: ["C:\\Users\\Demo\\Desktop\\Token Monitor.lnk", "C:\\Users\\Demo\\Startup\\Antigravity Live Monitor.lnk"],
+              browser_storage: ["ag_lang", "ag_ui_theme", "tm_tab_order", "tm_active_tab", "tm_cross_metric", "tm_instance_id"]
+            },
+            will_preserve: ["~/.gemini", "~/.codex", "~/.claude"]
+          };
+    """
+
+    def test_settings_modal_has_bilingual_uninstall_action_and_opens_modal(self) -> None:
+        self.run_js(self.INFO + r"""
+          const page = tabsPage({ snapshot: tabSnapshot(), lang: "tr" });
+          page.load("theme-switcher.js");
+          assert.equal(page.$("#agUninstallBtn"), null, "uninstall button is not in the theme switcher menu");
+
+          await openSettings(page);
+          const uninstallBtn = page.$("#tmOpenUninstallBtn");
+          assert.ok(uninstallBtn, "uninstall button lives inside Settings modal");
+          assert.ok(uninstallBtn.querySelector("svg"), "uses thin inline SVG icon");
+          assert.equal(uninstallBtn.textContent.trim(), "Uygulamayı Kaldır");
+
+          // Language switch updates the Settings modal uninstall entry live.
+          page.window.localStorage.setItem("ag_lang", "en");
+          page.document.documentElement.lang = "en";
+          page.window.dispatchEvent(new DomEvent("ag:langchange", { detail: { lang: "en", prev: "tr" } }));
+          assert.equal(page.$("#tmOpenUninstallBtn").textContent.trim(), "Uninstall App");
+
+          // Clicking the Settings button closes Settings modal, opens #tmUninstallModal, and requests uninstall-info.
+          press(page, "#tmOpenUninstallBtn");
+          await flush();
+          assert.equal(modalOpen(page), false, "Settings modal closes before opening Uninstall modal");
+          assert.equal(page.$("#tmUninstallModal").hidden, false);
+          const infoReqs = page.pending("/api/settings/uninstall-info");
+          assert.ok(infoReqs.length >= 1);
+          page.respond(infoReqs.at(-1), UNINSTALL_INFO);
+          await flush();
+          assert.match(page.$("#tmUninstallModal").textContent, /C:\\Apps\\token-monitor/);
+          assert.match(page.$("#tmUninstallModal").textContent, /~\/\.gemini/);
+        """)
+
+    def test_two_step_guard_gates_uninstall_and_clears_storage_on_success(self) -> None:
+        self.run_js(self.INFO + r"""
+          const page = createPage({
+            lang: "en",
+            storage: {
+              ag_lang: "en",
+              ag_ui_theme: "18-apple-liquid-glass",
+              tm_tab_order: '["overview","antigravity","codex","claude"]',
+              tm_active_tab: "codex",
+              tm_cross_metric: "raw",
+              tm_instance_id: "inst-abc-123",
+              tm_extra_pref: "1",
+              ag_extra_pref: "1",
+              unrelated_key: "keep-me"
+            },
+            html: '<header><div class="brand">Monitor</div><button type="button" id="tmSourcesBtn">Sources</button></header><main></main>'
+          });
+          page.load("provider-tabs.js");
+          const stream = page.streams.find(s => s.url.includes("limit=60"));
+          assert.equal(stream.readyState, 1);
+
+          page.window.TM_PROVIDER_TABS.openUninstallModal();
+          await flush();
+          page.respond(page.pending("/api/settings/uninstall-info").at(-1), UNINSTALL_INFO);
+          await flush();
+
+          const check = page.$("[data-uninstall-check]");
+          const input = page.$("[data-uninstall-confirm]");
+          const submit = page.$("[data-uninstall-submit]");
+          assert.ok(check && input && submit);
+          assert.equal(submit.disabled, true, "disabled initially");
+
+          // Step 1 alone is not enough.
+          check.checked = true;
+          check.dispatchEvent(new DomEvent("change", { bubbles: true }));
+          assert.equal(submit.disabled, true, "disabled with checkbox only");
+
+          // Wrong case / partial string stays disabled.
+          for (const bad of ["uninstall", "UNINSTAL", "UNINSTALL "]) {
+            input.value = bad;
+            input.dispatchEvent(new DomEvent("input", { bubbles: true }));
+            assert.equal(submit.disabled, true, "rejected: " + bad);
+          }
+
+          // Exact match enables submit.
+          input.value = "UNINSTALL";
+          input.dispatchEvent(new DomEvent("input", { bubbles: true }));
+          assert.equal(submit.disabled, false, "enabled when checkbox + UNINSTALL");
+
+          // Unchecking re-disables submit.
+          check.checked = false;
+          check.dispatchEvent(new DomEvent("change", { bubbles: true }));
+          assert.equal(submit.disabled, true);
+          check.checked = true;
+          check.dispatchEvent(new DomEvent("change", { bubbles: true }));
+          assert.equal(submit.disabled, false);
+
+          // Submit triggers POST /api/settings/uninstall and locks dialog while in flight.
+          submit.click();
+          await flush();
+          const postReq = page.pending("/api/settings/uninstall").find(r => r.init.method === "POST");
+          assert.ok(postReq, "POST /api/settings/uninstall sent");
+          assert.deepEqual(JSON.parse(postReq.init.body), { confirm: "UNINSTALL" });
+          page.key("Escape");
+          assert.equal(page.$("#tmUninstallModal").hidden, false, "cannot dismiss while submitting");
+
+          // Server confirms -> clears all TM/AG localStorage & expires cookies & stops SSE.
+          page.respond(postReq, { ok: true, scheduled: true, app_dir: UNINSTALL_INFO.app_dir, message: "Uninstall scheduled; server shutting down." });
+          await flush();
+
+          for (const k of ["ag_lang", "ag_ui_theme", "tm_tab_order", "tm_active_tab", "tm_cross_metric", "tm_instance_id", "tm_extra_pref", "ag_extra_pref"]) {
+            assert.equal(page.store.has(k), false, "cleared localStorage key: " + k);
+          }
+          assert.equal(page.store.get("unrelated_key"), "keep-me", "unrelated storage preserved");
+          assert.ok(page.cookieWrites.some(c => /^ag_lang=;.*max-age=0/i.test(c)), "ag_lang cookie expired");
+          assert.ok(page.cookieWrites.some(c => /^ag_theme=;.*max-age=0/i.test(c)), "ag_theme cookie expired");
+          assert.equal(stream.readyState, 2, "SSE stream closed after uninstall");
+          assert.match(page.$("#tmUninstallModal").textContent, /App uninstalled — you may close this window\./);
+        """)
+
+    def test_uninstall_error_keeps_storage_intact_and_shows_inline_error(self) -> None:
+        self.run_js(self.INFO + r"""
+          const page = createPage({
+            lang: "en",
+            storage: { ag_lang: "en", ag_ui_theme: "02-linear-graphite", tm_instance_id: "inst-abc-123" },
+            html: '<header><div class="brand">Monitor</div></header><main></main>'
+          });
+          page.load("provider-tabs.js");
+          page.window.TM_PROVIDER_TABS.openUninstallModal();
+          await flush();
+          page.respond(page.pending("/api/settings/uninstall-info").at(-1), UNINSTALL_INFO);
+          await flush();
+
+          const check = page.$("[data-uninstall-check]");
+          const input = page.$("[data-uninstall-confirm]");
+          check.checked = true;
+          check.dispatchEvent(new DomEvent("change", { bubbles: true }));
+          input.value = "UNINSTALL";
+          input.dispatchEvent(new DomEvent("input", { bubbles: true }));
+          page.$("[data-uninstall-submit]").click();
+          await flush();
+
+          const postReq = page.pending("/api/settings/uninstall").find(r => r.init.method === "POST");
+          page.respond(postReq, { ok: false, error: "Unsafe app directory" }, 403);
+          await flush();
+
+          assert.equal(page.$("#tmUninstallModal").hidden, false);
+          assert.equal(page.$("#tmUninstallModal .tm-modal-error").textContent, "Unsafe app directory");
+          assert.equal(page.store.get("ag_ui_theme"), "02-linear-graphite", "storage untouched on error");
+          assert.equal(page.store.get("tm_instance_id"), "inst-abc-123");
+          assert.equal(page.cookieWrites.length, 0, "cookies untouched on error");
+
+          page.key("Escape");
+          assert.equal(page.$("#tmUninstallModal").hidden, true);
+        """)
+
+    def test_instance_id_upgrade_preserves_prefs_and_mismatch_resets_and_reloads(self) -> None:
+        self.run_js(self.INFO + r"""
+          // Case A: normal upgrade (no tm_instance_id stored yet) -> saves instance_id without wiping prefs or reloading.
+          const upgrade = createPage({
+            lang: "en",
+            storage: { ag_lang: "en", ag_ui_theme: "18-apple-liquid-glass", tm_active_tab: "codex" },
+            html: '<header><div class="brand">Monitor</div></header><main></main>'
+          });
+          upgrade.load("provider-tabs.js");
+          await flush();
+          upgrade.respond(upgrade.pending("/api/settings/uninstall-info")[0], { ...UNINSTALL_INFO, instance_id: "inst-v1" });
+          await flush();
+          assert.equal(upgrade.store.get("tm_instance_id"), "inst-v1");
+          assert.equal(upgrade.store.get("ag_ui_theme"), "18-apple-liquid-glass");
+          assert.equal(upgrade.store.get("tm_active_tab"), "codex");
+          assert.equal(upgrade.reloads, 0);
+
+          // Case B: reinstall mismatch (stored tm_instance_id differs) -> wipes prefs & cookies, saves new id, reloads once.
+          const reinstall = createPage({
+            lang: "en",
+            storage: {
+              ag_lang: "en",
+              ag_ui_theme: "18-apple-liquid-glass",
+              tm_tab_order: '["codex","overview","antigravity","claude"]',
+              tm_active_tab: "codex",
+              tm_cross_metric: "raw",
+              tm_instance_id: "inst-old"
+            },
+            html: '<header><div class="brand">Monitor</div></header><main></main>'
+          });
+          reinstall.load("provider-tabs.js");
+          await flush();
+          reinstall.respond(reinstall.pending("/api/settings/uninstall-info")[0], { ...UNINSTALL_INFO, instance_id: "inst-new" });
+          await flush();
+          for (const k of ["ag_lang", "ag_ui_theme", "tm_tab_order", "tm_active_tab", "tm_cross_metric"]) {
+            assert.equal(reinstall.store.has(k), false, "reinstall cleared: " + k);
+          }
+          assert.equal(reinstall.store.get("tm_instance_id"), "inst-new");
+          assert.ok(reinstall.cookieWrites.some(c => /^ag_lang=;.*max-age=0/i.test(c)));
+          assert.ok(reinstall.cookieWrites.some(c => /^ag_theme=;.*max-age=0/i.test(c)));
+          assert.equal(reinstall.reloads, 1);
+
+          // Case C: matching instance_id -> keeps prefs, no reload.
+          const steady = createPage({
+            lang: "en",
+            storage: { ag_lang: "en", ag_ui_theme: "19-apple-liquid-glass-dark", tm_instance_id: "inst-new" },
+            html: '<header><div class="brand">Monitor</div></header><main></main>'
+          });
+          steady.load("provider-tabs.js");
+          await flush();
+          steady.respond(steady.pending("/api/settings/uninstall-info")[0], { ...UNINSTALL_INFO, instance_id: "inst-new" });
+          await flush();
+          assert.equal(steady.store.get("ag_ui_theme"), "19-apple-liquid-glass-dark");
+          assert.equal(steady.reloads, 0);
+        """)
+
+    def test_m5_instance_id_reload_loop_guard_prevents_infinite_reloads(self) -> None:
+        self.run_js(self.INFO + r"""
+          // Case A: localStorage.setItem fails silently / throws -> read('tm_instance_id') !== id -> must NOT reload.
+          const brokenStorage = createPage({
+            lang: "en",
+            storage: { ag_lang: "en", ag_ui_theme: "02-linear-graphite", tm_instance_id: "inst-old" },
+            html: '<header><div class="brand">Monitor</div></header><main></main>'
+          });
+          brokenStorage.window.localStorage.setItem = () => { throw new Error("QuotaExceededError"); };
+          brokenStorage.load("provider-tabs.js");
+          await flush();
+          brokenStorage.respond(brokenStorage.pending("/api/settings/uninstall-info")[0], { ...UNINSTALL_INFO, instance_id: "inst-new" });
+          await flush();
+          assert.equal(brokenStorage.reloads, 0, "does not reload if new instance_id failed to persist");
+
+          // Case B: sessionStorage already recorded a reload for this instance_id -> must NOT reload again.
+          const alreadyGuarded = createPage({
+            lang: "en",
+            storage: { ag_lang: "en", tm_instance_id: "inst-old" },
+            html: '<header><div class="brand">Monitor</div></header><main></main>'
+          });
+          alreadyGuarded.sessionStore.set("tm_instance_reload_inst-new", "1");
+          alreadyGuarded.load("provider-tabs.js");
+          await flush();
+          alreadyGuarded.respond(alreadyGuarded.pending("/api/settings/uninstall-info")[0], { ...UNINSTALL_INFO, instance_id: "inst-new" });
+          await flush();
+          assert.equal(alreadyGuarded.reloads, 0, "sessionStorage guard blocks repeat reload");
+        """)
+
+    def test_m6_uninstall_stops_native_bridge_streams_blocks_fetches_and_broadcasts(self) -> None:
+        self.run_js(self.INFO + r"""
+          const channels = [];
+          class FakeBroadcastChannel {
+            constructor(name) { this.name = name; this.onmessage = null; channels.push(this); }
+            postMessage(data) {
+              for (const ch of channels) {
+                if (ch !== this && ch.name === this.name && typeof ch.onmessage === "function") {
+                  ch.onmessage({ data });
+                }
+              }
+            }
+            close() {}
+          }
+          const page = createPage({
+            lang: "en",
+            storage: { ag_lang: "en", ag_ui_theme: "02-linear-graphite", tm_instance_id: "inst-abc-123" },
+            html: '<header><div class="brand">Monitor</div></header><main></main>'
+          });
+          page.window.BroadcastChannel = FakeBroadcastChannel;
+          page.load("provider-bridge.js");
+          page.load("provider-tabs.js");
+
+          // Open a native theme multiplexed EventSource as themes do on load.
+          const nativeEs = new page.window.EventSource("/api/events?range=7d");
+          assert.equal(nativeEs.readyState, 1);
+          const openStreamsBefore = page.streams.filter(s => s.readyState !== 2);
+          assert.ok(openStreamsBefore.length >= 2, "both native and tabs EventSources are open");
+
+          // Second tab listener on BroadcastChannel.
+          let receivedBroadcast = null;
+          const peer = new FakeBroadcastChannel("tm_uninstall");
+          peer.onmessage = ev => { receivedBroadcast = ev.data; };
+
+          // Complete uninstall flow.
+          page.window.TM_PROVIDER_TABS.openUninstallModal();
+          await flush();
+          page.respond(page.pending("/api/settings/uninstall-info").at(-1), UNINSTALL_INFO);
+          await flush();
+          const check = page.$("[data-uninstall-check]");
+          const input = page.$("[data-uninstall-confirm]");
+          check.checked = true;
+          check.dispatchEvent(new DomEvent("change", { bubbles: true }));
+          input.value = "UNINSTALL";
+          input.dispatchEvent(new DomEvent("input", { bubbles: true }));
+          page.$("[data-uninstall-submit]").click();
+          await flush();
+          const postReq = page.pending("/api/settings/uninstall").find(r => r.init.method === "POST");
+          page.respond(postReq, { ok: true, scheduled: true, app_dir: UNINSTALL_INFO.app_dir, message: "Uninstall scheduled; server shutting down." });
+          await flush();
+
+          assert.equal(page.window.__TM_UNINSTALLED__, true, "global uninstall flag set for /api/health guard");
+          assert.equal(nativeEs.readyState, 2, "native bridge EventSource closed");
+          assert.ok(page.streams.every(s => s.readyState === 2), "all EventSource streams closed");
+          assert.deepEqual(receivedBroadcast, { type: "uninstalled" }, "peer tabs notified via BroadcastChannel");
+
+          // Further /api/ fetches and new EventSources are blocked without hitting network.
+          const reqCountBefore = page.requests.length;
+          const streamCountBefore = page.streams.length;
+          let rejected = false;
+          try { await page.window.fetch("/api/health"); } catch { rejected = true; }
+          assert.equal(rejected, true, "post-uninstall /api/ fetch rejected locally");
+          assert.equal(page.requests.length, reqCountBefore, "no network fetch issued after uninstall");
+          const lateEs = new page.window.EventSource("/api/events?range=7d");
+          assert.equal(lateEs.readyState, 2, "post-uninstall EventSource returns closed stub");
+          assert.equal(page.streams.length, streamCountBefore, "no underlying EventSource opened after uninstall");
         """)
 
 

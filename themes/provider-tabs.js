@@ -48,7 +48,8 @@
   let crossMetric = read("tm_cross_metric");
   if (!CROSS_METRICS.includes(crossMetric)) crossMetric = "net";
 
-  let header, bar, workspace, drawer, sourcesModal, switchModal, lang;
+  let header, bar, workspace, drawer, sourcesModal, switchModal, uninstallModal, lang;
+  let appUninstalled = false, tickTimer = null, reloadingForInstance = false, uninstallChannel = null;
   let currentThemeId = "02", currentThemeSlug = THEME_SLUGS["02"];
   let snapshot = {}, received = false, tabTouched = false, orderTouched = false;
   // When the snapshot's serverEpoch arrived, on a clock that ignores changes to the system time.
@@ -230,7 +231,7 @@
   }
 
   function applyThemeAttributes() {
-    const hosts = [bar, workspace, drawer, sourcesModal, switchModal].filter(Boolean);
+    const hosts = [bar, workspace, drawer, sourcesModal, switchModal, uninstallModal].filter(Boolean);
     document.documentElement.dataset.tmTheme = currentThemeId;
     document.documentElement.dataset.tmSlug = currentThemeSlug;
     document.documentElement.dataset.tmActiveTab = active;
@@ -258,7 +259,7 @@
       link.dataset.tmSkinCss = currentThemeId;
       link.href = cssHref;
       link.onload = () => {
-        for (const el of [bar, workspace, drawer, sourcesModal, switchModal]) {
+        for (const el of [bar, workspace, drawer, sourcesModal, switchModal, uninstallModal]) {
           if (el) el.dataset.tmSkinCssLoaded = "1";
         }
       };
@@ -275,7 +276,7 @@
       script.src = jsSrc;
       script.async = true;
       script.onload = () => {
-        for (const el of [bar, workspace, drawer, sourcesModal, switchModal]) {
+        for (const el of [bar, workspace, drawer, sourcesModal, switchModal, uninstallModal]) {
           if (el) el.dataset.tmSkinJsLoaded = "1";
         }
         notifySkinUpdated(currentThemeId);
@@ -355,7 +356,8 @@
       mono: prop("mono", "font-mono") || "ui-monospace, Consolas, monospace"
     };
     probe.remove();
-    for (const el of [bar, workspace, drawer, sourcesModal, switchModal]) {
+    for (const el of [bar, workspace, drawer, sourcesModal, switchModal, uninstallModal]) {
+      if (!el) continue;
       el.dataset.skin = ink ? "ink" : glass ? "glass" : "plain";
       el.dataset.tmMode = dark ? "dark" : "light";
       el.style.colorScheme = dark ? "dark" : "light";
@@ -615,6 +617,35 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
 [data-tm-root] .tm-segments button {flex:1 1 auto;padding:5px 9px;min-height:28px;text-align:center;border-radius:0;font-size:12px}
 [data-tm-root] .tm-segments button:hover {background:var(--tm-wash)}
 [data-tm-root] .tm-segments [aria-pressed=true], [data-tm-root] .tm-modal-foot .tm-primary:not(:disabled) {background:var(--tm-accent);color:var(--tm-bg);font-weight:600}
+/* Safe Uninstall modal: contrast-safe across light, dark, Apple Liquid Glass, terminal & E-Ink skins */
+[data-tm-host=modal] .tm-uninstall-dialog {width:min(100%,620px)}
+[data-tm-root] .tm-uninstall-box {padding:12px 14px;gap:8px}
+[data-tm-root] .tm-uninstall-remove {border-left:3px solid var(--tm-warn,#c0392b)}
+[data-tm-root] .tm-uninstall-preserve {border-left:3px solid var(--tm-accent)}
+[data-tm-root] .tm-uninstall-list {margin:0;padding-left:18px;display:grid;gap:4px;font-size:12px;line-height:1.45}
+[data-tm-root] .tm-uninstall-list li {overflow-wrap:anywhere}
+[data-tm-root] .tm-uninstall-list code {font-family:var(--tm-mono);font-size:11.5px;overflow-wrap:anywhere}
+[data-tm-root] .tm-uninstall-guard {padding:12px 14px;gap:10px}
+[data-tm-root] .tm-uninstall-check {display:flex;gap:9px;align-items:flex-start;cursor:pointer;font-size:12px;line-height:1.45}
+[data-tm-root] .tm-uninstall-dialog input[type=checkbox] {appearance:auto;flex:none;width:16px;height:16px;min-height:0;margin:2px 0 0;padding:0;accent-color:var(--tm-warn,#c0392b)}
+[data-tm-root] .tm-uninstall-confirm-wrap {display:grid;gap:5px}
+[data-tm-root] .tm-uninstall-confirm-wrap label {font-size:12px;font-weight:600}
+[data-tm-root] .tm-uninstall-confirm-wrap input {width:100%;font-family:var(--tm-mono);letter-spacing:0.04em}
+[data-tm-root] .tm-btn-danger {border-color:var(--tm-warn,#c0392b);color:var(--tm-warn,#c0392b);font-weight:650}
+[data-tm-root] .tm-modal-foot .tm-btn-danger:not(:disabled) {background:var(--tm-warn,#c0392b);border-color:var(--tm-warn,#c0392b);color:#ffffff;font-weight:650}
+[data-tm-root] .tm-modal-foot .tm-btn-danger:hover:not(:disabled) {filter:brightness(0.92)}
+[data-tm-root][data-skin=ink] .tm-uninstall-remove {border-left-color:var(--tm-fg)}
+[data-tm-root][data-skin=ink] .tm-uninstall-dialog input[type=checkbox] {accent-color:var(--tm-fg)}
+[data-tm-root][data-skin=ink] .tm-btn-danger {border-color:var(--tm-fg);color:var(--tm-fg)}
+[data-tm-root][data-skin=ink] .tm-modal-foot .tm-btn-danger:not(:disabled) {background:var(--tm-fg);border-color:var(--tm-fg);color:var(--tm-bg)}
+[data-tm-root] .tm-uninstall-done {padding:16px;display:grid;gap:8px}
+[data-tm-root] .tm-uninstall-settings-card {border-left:3px solid var(--tm-warn,#c0392b)}
+[data-tm-root][data-skin=ink] .tm-uninstall-settings-card {border-left-color:var(--tm-fg)}
+[data-tm-root] .tm-uninstall-settings-head {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+[data-tm-root] .tm-uninstall-settings-copy {display:grid;gap:4px;min-width:0;flex:1 1 240px}
+[data-tm-root] .tm-uninstall-settings-copy p {margin:0;font-size:12px;line-height:1.45}
+[data-tm-root] .tm-uninstall-btn-inline {display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex:none}
+[data-tm-root] .tm-uninstall-btn-inline svg {width:13px;height:13px;flex:none}
 /* Account switch correction: structure only, every skin arranges and dresses it */
 [data-tm-host=modal] .tm-switch-fix {width:min(100%,760px)}
 [data-tm-root] .tm-sf-body {display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:16px}
@@ -2475,8 +2506,9 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
     renderDetail();
   }
   function dialogKeys(event) {
-    if (!sourceEditor && !switchFix && !detail) return;
-    const modal = !!(sourceEditor || switchFix), host = sourceEditor ? sourcesModal : switchFix ? switchModal : drawer;
+    if (!sourceEditor && !switchFix && !uninstallState && !detail) return;
+    const modal = !!(sourceEditor || switchFix || uninstallState);
+    const host = sourceEditor ? sourcesModal : switchFix ? switchModal : uninstallState ? uninstallModal : drawer;
     // The themes listen for shortcuts such as P, / and 1-9 on the document. Typing and default actions still work.
     if (modal) event.stopPropagation();
     if (event.key === "Escape") {
@@ -2484,6 +2516,7 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
       event.stopPropagation();
       if (sourceEditor) closeSourcesModal();
       else if (switchFix) closeSwitchFix();
+      else if (uninstallState) closeUninstallModal();
       else closeDrawer();
     } else if (event.key === "Tab") {
       const nodes = host.querySelectorAll('button:enabled,input:enabled,select:enabled,[tabindex="0"]');
@@ -2609,7 +2642,7 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
   // Identifies a control across renders. Opening an account list shifts the position of everything below it.
   function controlKey({dataset:d}) {
     if (d.shareMode != null) return ["share", d.shareProvider, d.shareAccount, d.shareMode].join("|");
-    const name = ["toggleSharing", "sourceVis", "sourcePath", "clearPath", "saveSources"].find(key => d[key] != null);
+    const name = ["toggleSharing", "sourceVis", "sourcePath", "clearPath", "saveSources", "openUninstall"].find(key => d[key] != null);
     return name ? name + "|" + d[name] : "";
   }
   function renderSourcesModal() {
@@ -2633,6 +2666,19 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
           "Session folders are detected automatically. You can set a custom folder and choose whether to show or hide each source.")}</p>
         ${message ? `<div class="tm-modal-error" role="alert">${esc(message)}</div>` : ""}
         ${loading ? `<p role="status">${t("Yükleniyor…", "Loading…")}</p>` : draft ? PROVIDERS.map(sourceCard).join("") : ""}
+        ${!loading ? `<div class="tm-source tm-panel tm-stack tm-uninstall-settings-card" data-tm-region="danger-zone">
+          <div class="tm-uninstall-settings-head">
+            <div class="tm-uninstall-settings-copy">
+              <h3>${esc(t("Uygulamayı Kaldır", "Uninstall App"))}</h3>
+              <p class="tm-dim">${esc(t("Uygulama dosyalarını, kısayolları ve token ayarlarını cihazdan kalıcı olarak siler. AI oturum verilerine dokunulmaz.",
+                "Permanently remove app files, shortcuts, and token settings from this device. AI session data is preserved."))}</p>
+            </div>
+            <button type="button" class="tm-btn tm-btn-danger tm-uninstall-btn-inline" id="tmOpenUninstallBtn" data-open-uninstall aria-haspopup="dialog" aria-controls="tmUninstallModal" ${saving || offline ? "disabled" : ""}>
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+              <span>${esc(t("Uygulamayı Kaldır", "Uninstall App"))}</span>
+            </button>
+          </div>
+        </div>` : ""}
       </div>
       <div class="tm-modal-foot tm-rule tm-controls" data-tm-region="modal-foot">
         <button type="button" class="tm-btn" data-close-sources ${locked}>${t("İptal", "Cancel")}</button>
@@ -2648,7 +2694,7 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
   }
 
   async function openSourcesModal() {
-    if (!sourcesModal || sourceEditor || switchFix) return;
+    if (!sourcesModal || sourceEditor || switchFix || uninstallState) return;
     closeDrawer();
     const state = sourceEditor = {focus:document.activeElement, items:snapshot.providers?.items};
     sourcesModal.hidden = false;
@@ -2705,8 +2751,13 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
     if (event.target === sourcesModal || event.target.closest("[data-close-sources]")) return closeSourcesModal();
     const button = event.target.closest("button");
     if (!button || sourceEditor.saving) return;
-    const {clearPath, sourceVis, toggleSharing, shareProvider, shareAccount, shareMode} = button.dataset;
+    const {clearPath, sourceVis, toggleSharing, shareProvider, shareAccount, shareMode, openUninstall} = button.dataset;
     if (offline && !toggleSharing) return;
+    if (openUninstall != null) {
+      closeSourcesModal();
+      openUninstallModal();
+      return;
+    }
     if (toggleSharing || shareMode) {
       if (toggleSharing) sourceEditor.expandedSharing[toggleSharing] = !sourceEditor.expandedSharing[toggleSharing];
       else sourceEditor.sharingDraft[shareProvider][shareAccount] = shareMode;
@@ -3014,7 +3065,7 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
   }
 
   async function openSwitchFix() {
-    if (!switchModal || switchFix || sourceEditor) return;
+    if (!switchModal || switchFix || sourceEditor || uninstallState) return;
     closeDrawer();
     const state = switchFix = {focus:document.activeElement, names:new Map(), starts:[], account:"", from:NaN, picked:false,
       until:"now", to:NaN, plan:null, resets:new Set(), confirmed:false, error:"", loading:!offline};
@@ -3146,6 +3197,279 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
     window.__TM_BRIDGE?.refreshSnapshot?.();
   }
 
+  // --- Clean Uninstall & Reinstall Instance Reset ---
+  const KNOWN_STORAGE_KEYS = [
+    "ag_lang", "ag_ui_theme", "tm_tab_order", "tm_active_tab", "tm_cross_metric", "tm_instance_id"
+  ];
+  function expireCookie(name) {
+    try {
+      document.cookie = name + "=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax";
+    } catch { /* ignore */ }
+  }
+  function clearBrowserStorage(opts = {}) {
+    const keepId = typeof opts.keepInstanceId === "string" && opts.keepInstanceId ? opts.keepInstanceId : null;
+    try {
+      const keys = new Set(KNOWN_STORAGE_KEYS);
+      if (typeof localStorage !== "undefined" && localStorage) {
+        if (typeof localStorage.length === "number" && typeof localStorage.key === "function") {
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && /^(?:tm_|ag_)/.test(k)) keys.add(k);
+          }
+        }
+        for (const k of keys) {
+          if (keepId && k === "tm_instance_id") continue;
+          try { localStorage.removeItem(k); } catch { /* ignore */ }
+        }
+        if (keepId) {
+          try { localStorage.setItem("tm_instance_id", keepId); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+    expireCookie("ag_lang");
+    expireCookie("ag_theme");
+  }
+  function checkInstanceId(serverInstanceId) {
+    if (appUninstalled || window.__TM_UNINSTALLED__ || reloadingForInstance) return false;
+    const id = typeof serverInstanceId === "string" ? serverInstanceId.trim() : "";
+    if (!id) return false;
+    const stored = read("tm_instance_id");
+    if (!stored) {
+      write("tm_instance_id", id);
+      return false;
+    }
+    if (stored !== id) {
+      const guardKey = "tm_instance_reload_" + id;
+      let alreadyReloaded = false;
+      try {
+        alreadyReloaded = typeof sessionStorage !== "undefined" && sessionStorage.getItem(guardKey) === "1";
+      } catch { /* ignore */ }
+      clearBrowserStorage({ keepInstanceId: id });
+      // Verify the new instance_id persisted and this tab session has not already reloaded for it.
+      if (alreadyReloaded || read("tm_instance_id") !== id) return false;
+      reloadingForInstance = true;
+      try {
+        if (typeof sessionStorage !== "undefined") sessionStorage.setItem(guardKey, "1");
+      } catch { /* ignore */ }
+      try { window.location.reload?.(); } catch { /* ignore */ }
+      return true;
+    }
+    return false;
+  }
+  async function checkInstanceOnBoot() {
+    if (offline || appUninstalled || window.__TM_UNINSTALLED__) return;
+    try {
+      const res = await fetch("/api/settings/uninstall-info", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.ok !== false && data.instance_id) {
+        checkInstanceId(data.instance_id);
+      }
+    } catch { /* Ignore transient boot errors. */ }
+  }
+  function stopLiveConnectionsAfterUninstall(opts = {}) {
+    const broadcast = opts.broadcast !== false;
+    window.__TM_UNINSTALLED__ = true;
+    appUninstalled = true;
+    connectionError = false;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    if (source) {
+      try { source.close(); } catch { /* ignore */ }
+      source = null;
+    }
+    if (tickTimer) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    try { window.__TM_BRIDGE?.stop?.(); } catch { /* ignore */ }
+    if (broadcast && uninstallChannel) {
+      try { uninstallChannel.postMessage({ type: "uninstalled" }); } catch { /* ignore */ }
+    }
+    render();
+  }
+
+  let uninstallState = null;
+
+  function canConfirmUninstall(state) {
+    return !!(state && !offline && !state.loading && !state.submitting && !state.done &&
+      state.info && state.checked && state.confirmText === "UNINSTALL");
+  }
+  function syncUninstallButton() {
+    if (!uninstallModal || !uninstallState) return;
+    const btn = uninstallModal.querySelector("[data-uninstall-submit]");
+    if (btn) btn.disabled = !canConfirmUninstall(uninstallState);
+  }
+  function renderUninstallModal() {
+    if (!uninstallModal || !uninstallState) return;
+    const state = uninstallState;
+    const locked = state.submitting ? "disabled" : "";
+    const message = offline
+      ? t("Uygulamayı kaldırmak için yerel sunucunun çalışıyor olması gerekir.", "The local server must be running to uninstall the app.")
+      : state.error;
+    const info = state.info || {};
+    const willRemove = info.will_remove || {};
+    const appDir = info.app_dir || willRemove.app_dir || "";
+    const dataFiles = list(willRemove.data_files);
+    const shortcuts = list(willRemove.shortcuts);
+    const storageKeys = list(willRemove.browser_storage);
+    const preserved = list(info.will_preserve);
+
+    const removeItems = [];
+    if (appDir) {
+      removeItems.push(`<li><strong>${t("Uygulama klasörü:", "Application directory:")}</strong> <code>${escRaw(appDir)}</code></li>`);
+    }
+    const dataList = dataFiles.length ? dataFiles : ["accounts.json", "turns_history.jsonl", "logs/"];
+    removeItems.push(`<li><strong>${t("Çalışma verileri:", "Runtime data:")}</strong> ${dataList.map(f => `<code>${escRaw(f)}</code>`).join(", ")}</li>`);
+    if (shortcuts.length) {
+      removeItems.push(`<li><strong>${t("Kısayollar ve otomatik başlatma:", "Shortcuts & autostart:")}</strong> ${shortcuts.map(s => `<code>${escRaw(s)}</code>`).join(", ")}</li>`);
+    } else {
+      removeItems.push(`<li><strong>${t("Kısayollar ve otomatik başlatma:", "Shortcuts & autostart:")}</strong> ${t("Masaüstü kısayolu ve sistem başlangıç kaydı", "Desktop shortcut and login autostart entry")}</li>`);
+    }
+    const storageLabel = storageKeys.length
+      ? storageKeys.map(k => `<code>${escRaw(k)}</code>`).join(", ")
+      : "<code>localStorage</code>";
+    removeItems.push(`<li><strong>${t("Tarayıcı ayarları ve token yapılandırması:", "Browser settings & token setup:")}</strong> ${storageLabel} + ${t("çerezler", "cookies")} (<code>ag_lang</code>, <code>ag_theme</code>)</li>`);
+
+    const preserveList = preserved.length ? preserved : ["~/.gemini", "~/.codex", "~/.claude"];
+    const preserveItems = preserveList.map(p => `<li><code>${escRaw(p)}</code></li>`).join("");
+
+    uninstallModal.innerHTML = `<form class="tm-dialog tm-panel tm-uninstall-dialog" novalidate data-tm-region="modal" data-uninstall-state="${state.done ? "done" : state.loading ? "loading" : "confirm"}" role="dialog" aria-modal="true" tabindex="-1" style="outline:0" aria-labelledby="tmUninstallTitle">
+      <div class="tm-modal-head tm-between" data-tm-region="modal-head">
+        <h2 id="tmUninstallTitle">${esc(state.done ? t("Uygulama kaldırıldı", "App uninstalled") : t("Uygulamayı Kaldır", "Uninstall App"))}</h2>
+        ${state.done ? "" : `<button type="button" class="tm-icon" data-close-uninstall aria-label="${t("Kapat", "Close")}" ${locked}>${icon("close")}</button>`}
+      </div>
+      <div class="tm-modal-body tm-stack" data-tm-region="modal-body">
+        ${message && !state.done ? `<div class="tm-modal-error" role="alert">${esc(message)}</div>` : ""}
+        ${state.loading ? `<p role="status">${t("Kaldırma bilgileri yükleniyor…", "Loading uninstall details…")}</p>` : ""}
+        ${state.done ? `<div class="tm-uninstall-done tm-panel" role="status">
+          <p><strong>${t("Uygulama kaldırıldı — bu pencereyi kapatabilirsiniz.", "App uninstalled — you may close this window.")}</strong></p>
+          <p class="tm-dim">${t("Tarayıcı depolama verileri ve çerezler temizlendi, sunucu durduruluyor.", "Browser storage and cookies have been cleared and the local server is shutting down.")}</p>
+        </div>` : ""}
+        ${!state.loading && !state.done && state.info ? `
+          <div class="tm-uninstall-box tm-uninstall-remove tm-panel tm-stack">
+            <h3>${t("Kalıcı olarak silinecekler", "Permanently deleted")}</h3>
+            <ul class="tm-uninstall-list">${removeItems.join("")}</ul>
+          </div>
+          <div class="tm-uninstall-box tm-uninstall-preserve tm-panel tm-stack">
+            <h3>${t("Korunacaklar (dokunulmaz)", "Preserved (untouched)")}</h3>
+            <ul class="tm-uninstall-list">${preserveItems}</ul>
+            <p class="tm-dim">${t("AI sağlayıcı oturum verileriniz ve hesap geçmişiniz silinmez.", "Your AI provider session data is left completely untouched.")}</p>
+          </div>
+          <div class="tm-uninstall-guard tm-panel tm-stack">
+            <label class="tm-uninstall-check">
+              <input type="checkbox" data-uninstall-check ${state.checked ? "checked" : ""} ${locked}>
+              <span>${t("Uygulama dosyalarının, kısayolların ve token ayarlarının kalıcı olarak silineceğini onaylıyorum.", "I confirm permanent removal of app files, shortcuts, and token settings.")}</span>
+            </label>
+            <div class="tm-uninstall-confirm-wrap">
+              <label for="tmUninstallConfirmInput">${t("Onaylamak için UNINSTALL yazın", "Type UNINSTALL to confirm")}</label>
+              <input type="text" id="tmUninstallConfirmInput" data-uninstall-confirm value="${escRaw(state.confirmText)}" placeholder="UNINSTALL" autocomplete="off" spellcheck="false" ${locked}>
+            </div>
+          </div>` : ""}
+      </div>
+      <div class="tm-modal-foot tm-rule tm-controls" data-tm-region="modal-foot">
+        ${state.done
+          ? `<button type="button" class="tm-btn" data-close-uninstall>${t("Kapat", "Close")}</button>`
+          : `<button type="button" class="tm-btn" data-close-uninstall ${locked}>${t("İptal", "Cancel")}</button>
+             <button type="submit" class="tm-btn tm-btn-danger" data-uninstall-submit ${canConfirmUninstall(state) ? "" : "disabled"}>
+               ${state.submitting ? t("Kaldırılıyor…", "Uninstalling…") : t("Uygulamayı Kaldır", "Uninstall App")}</button>`}
+      </div></form>`;
+    const focusTarget = state.done
+      ? uninstallModal.querySelector("[data-close-uninstall]")
+      : uninstallModal.querySelector("[data-uninstall-check]") || uninstallModal.querySelector("[data-close-uninstall]") || uninstallModal.querySelector(".tm-dialog");
+    focusTarget?.focus({ preventScroll: true });
+  }
+
+  async function openUninstallModal() {
+    if (!uninstallModal || uninstallState || sourceEditor || switchFix) return;
+    closeDrawer();
+    const state = uninstallState = {
+      focus: document.activeElement,
+      loading: !offline,
+      submitting: false,
+      done: false,
+      error: "",
+      info: null,
+      checked: false,
+      confirmText: ""
+    };
+    uninstallModal.hidden = false;
+    renderUninstallModal();
+    if (offline) return;
+    try {
+      const res = await fetch("/api/settings/uninstall-info", { cache: "no-store" });
+      const data = await res.json();
+      if (!res.ok || data?.ok === false) throw new Error(data?.error || "");
+      if (state !== uninstallState) return;
+      state.info = data;
+    } catch (err) {
+      if (state !== uninstallState) return;
+      state.error = (err && err.message) || t("Kaldırma bilgileri yüklenemedi.", "Unable to load uninstall details.");
+    }
+    state.loading = false;
+    renderUninstallModal();
+  }
+
+  function closeUninstallModal() {
+    if (!uninstallState || uninstallState.submitting) return;
+    const focus = uninstallState.focus;
+    uninstallState = null;
+    uninstallModal.hidden = true;
+    uninstallModal.replaceChildren();
+    (focus?.isConnected && focus !== document.body ? focus : document.getElementById("agThemeSwitcherBtn"))?.focus({ preventScroll: true });
+  }
+
+  function uninstallClick(event) {
+    if (event.target === uninstallModal || event.target.closest("[data-close-uninstall]")) {
+      return closeUninstallModal();
+    }
+  }
+
+  function uninstallInput(event) {
+    const state = uninstallState, el = event.target;
+    if (!state || state.submitting || state.done) return;
+    if (el.dataset.uninstallCheck != null) {
+      state.checked = !!el.checked;
+      syncUninstallButton();
+    } else if (el.dataset.uninstallConfirm != null) {
+      state.confirmText = el.value;
+      syncUninstallButton();
+    }
+  }
+
+  async function submitUninstall(event) {
+    event.preventDefault();
+    const state = uninstallState;
+    if (!canConfirmUninstall(state)) return;
+    state.submitting = true;
+    state.error = "";
+    renderUninstallModal();
+    try {
+      const res = await fetch("/api/settings/uninstall", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm: "UNINSTALL" }),
+        signal: typeof AbortSignal !== "undefined" ? AbortSignal.timeout?.(30000) : undefined
+      });
+      let data = null;
+      try { data = await res.json(); } catch { data = null; }
+      if (!res.ok || data?.ok !== true) {
+        throw new Error(data?.error || t("Kaldırma işlemi tamamlanamadı.", "Uninstall could not be completed."));
+      }
+      if (state !== uninstallState) return;
+      clearBrowserStorage();
+      stopLiveConnectionsAfterUninstall();
+      state.submitting = false;
+      state.done = true;
+      renderUninstallModal();
+    } catch (err) {
+      if (state !== uninstallState) return;
+      state.submitting = false;
+      state.error = (err && err.message) || t("Kaldırma işlemi tamamlanamadı.", "Uninstall could not be completed.");
+      renderUninstallModal();
+    }
+  }
+
   function crossTarget(id) {
     return Array.from(workspace.querySelectorAll("[data-cross-run]")).find(el => el.dataset.crossRun === id);
   }
@@ -3173,7 +3497,7 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
 
   function hideAfter(node) {
     for (let el = node.nextElementSibling; el; el = el.nextElementSibling) {
-      if (el.matches("#tmProviderTabBar,#tmProviderWorkspace,#tmCodexDrawerHost,#tmSourcesModal,#tmSwitchFix,script,style,link,#agThemeSwitcherMenu,#agParamPopover,.ag-param-popover")) continue;
+      if (el.matches("#tmProviderTabBar,#tmProviderWorkspace,#tmCodexDrawerHost,#tmSourcesModal,#tmSwitchFix,#tmUninstallModal,script,style,link,#agThemeSwitcherMenu,#agParamPopover,.ag-param-popover")) continue;
       if (el.hidden || getComputedStyle(el).display === "none") continue;
       el.classList.add("tm-hidden-by-tabs");
       hidden.add(el);
@@ -3252,7 +3576,7 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
     }
     const content = active === "overview" ? overview(counts) : active === "codex" ? codexView() : claudeView();
     const hasCross = active === "overview" && visibleProviders.length >= 2 && visibleCrossRuns().length > 0;
-    const notice = offline ? t("Çevrimdışı görünüm", "Offline view") :
+    const notice = appUninstalled ? "" : offline ? t("Çevrimdışı görünüm", "Offline view") :
       connectionError ? t("Canlı bağlantı kesildi. Yeniden deneniyor…", "Disconnected. Reconnecting…") : "";
     const noticeHtml = notice ? `<div role="status" class="tm-dim tm-notice-bar" data-tm-region="notice">${notice}</div>` : "";
     const html = `${noticeHtml}<div class="tm-page" data-tm-region="page" data-tm-view="${active}" data-has-cross="${hasCross ? "1" : "0"}" data-cols="${visibleProviders.length}">${content}</div>`;
@@ -3293,12 +3617,14 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
     if (!res.ok) throw new Error("Save failed");
   }
   function rememberTabs() {
+    if (appUninstalled || window.__TM_UNINSTALLED__) return;
     write("tm_tab_order", JSON.stringify(order));
     write("tm_active_tab", active);
   }
   // Serialize preference writes so an older click cannot win on a slow server.
   let savingTabs = false, queuedTabs = null;
   async function persistTabs() {
+    if (appUninstalled || window.__TM_UNINSTALLED__) return;
     rememberTabs();
     if (offline) return;
     queuedTabs = {tabOrder:order.slice(), activeTab:active};
@@ -3332,7 +3658,10 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
     persistTabs();
   }
   function receive(data) {
-    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    if (appUninstalled || !data || typeof data !== "object" || Array.isArray(data)) return;
+    if (data.instance_id || data.instanceId) {
+      if (checkInstanceId(data.instance_id || data.instanceId)) return;
+    }
     if (data.serverEpoch !== snapshot.serverEpoch) snapshotAt = nowMono();
     snapshot = data;
     connectionError = false;
@@ -3357,29 +3686,30 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
   }
   let revision = 0, source, retryTimer, delay = 1000;
   async function refresh() {
-    if (offline || !workspace) return;
+    if (offline || appUninstalled || !workspace) return;
     const request = ++revision;
     try {
       const res = await fetch("/api/snapshot" + QUERY, {cache:"no-store"});
       if (!res.ok) throw new Error("Snapshot request failed");
       const data = await res.json();
-      if (request === revision) receive(data);
+      if (request === revision && !appUninstalled) receive(data);
     } catch {
-      if (request === revision) {
+      if (request === revision && !appUninstalled) {
         connectionError = true;
         render();
       }
     }
   }
   function connect() {
-    if (offline) return;
+    if (offline || appUninstalled) return;
     function retry() {
+      if (appUninstalled) return;
       source?.close();
       source = null;
       connectionError = true;
       render();
       clearTimeout(retryTimer);
-      retryTimer = setTimeout(() => { refresh(); connect(); }, delay);
+      retryTimer = setTimeout(() => { if (!appUninstalled) { refresh(); connect(); } }, delay);
       delay = Math.min(30000, delay * 2);
     }
     try {
@@ -3795,8 +4125,10 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
     sourcesModal.hidden = true;
     switchModal = root("div", "tmSwitchFix", "tm-modal-host", "modal");
     switchModal.hidden = true;
+    uninstallModal = root("div", "tmUninstallModal", "tm-modal-host", "modal");
+    uninstallModal.hidden = true;
     header.after(bar, workspace);
-    document.body.append(drawer, sourcesModal, switchModal);
+    document.body.append(drawer, sourcesModal, switchModal, uninstallModal);
     styles();
     skin();
     loadThemeSkin();
@@ -3818,6 +4150,11 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
     switchModal.addEventListener("input", switchFixInput);
     switchModal.addEventListener("change", switchFixInput);
     switchModal.addEventListener("submit", event => { event.preventDefault(); applySwitchFix(); });
+    window.addEventListener("tm:open-uninstall", openUninstallModal);
+    uninstallModal.addEventListener("click", uninstallClick);
+    uninstallModal.addEventListener("input", uninstallInput);
+    uninstallModal.addEventListener("change", uninstallInput);
+    uninstallModal.addEventListener("submit", submitUninstall);
     drawer.addEventListener("click", event => {
       if (event.target === drawer || event.target.closest("[data-close]")) closeDrawer();
       else if (event.target.closest("[data-tab]")) handleClick(event);
@@ -3840,6 +4177,10 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
         switchFix.planError = relabel(switchFix.planError);
         renderSwitchFix();
       }
+      if (uninstallState) {
+        uninstallState.error = relabel(uninstallState.error);
+        renderUninstallModal();
+      }
     });
     window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", skin);
     // Track theme-internal dark/light toggles (e.g. 07-macos-native data-theme="light|dark").
@@ -3849,8 +4190,19 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
       });
     }
     render();
-    setInterval(tick, 1000);
+    tickTimer = setInterval(tick, 1000);
+    if (typeof BroadcastChannel === "function") {
+      try {
+        uninstallChannel = new BroadcastChannel("tm_uninstall");
+        uninstallChannel.onmessage = event => {
+          if (event?.data?.type === "uninstalled" && !appUninstalled) {
+            stopLiveConnectionsAfterUninstall({ broadcast: false });
+          }
+        };
+      } catch { uninstallChannel = null; }
+    }
     if (!offline) {
+      checkInstanceOnBoot();
       refresh();
       connect();
       window.addEventListener("pagehide", () => {
@@ -3859,7 +4211,7 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
         source = null;
       });
       window.addEventListener("pageshow", event => {
-        if (event.persisted) { refresh(); connect(); }
+        if (event.persisted && !appUninstalled) { refresh(); connect(); }
       });
     }
   }
@@ -3867,7 +4219,7 @@ html[data-tm-active-provider="codex"] :is(#accountsGrid, #accountsContainer, #ac
   window.TM_PROVIDER_TABS = {
     __loaded:true, setTab, getActiveTab:() => active, getTabOrder:() => order.slice(),
     getThemeId:() => currentThemeId, getThemeSlug:() => currentThemeSlug,
-    openCodexDrawer, openClaudeDrawer, openAgDrawer, openSessionDrawer:openDrawer, jumpToCrossRun, crossBadgeInfo, openSourcesModal, openSwitchFix, refresh,
+    openCodexDrawer, openClaudeDrawer, openAgDrawer, openSessionDrawer:openDrawer, jumpToCrossRun, crossBadgeInfo, openSourcesModal, openSwitchFix, openUninstallModal, clearBrowserStorage, checkInstanceId, refresh,
     rerender:() => { barMarkup = ""; pageMarkup = ""; render(); }
   };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mount, {once:true});

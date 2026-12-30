@@ -110,15 +110,18 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from bisect import bisect_left, bisect_right
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -188,8 +191,10 @@ LIVE_RELOAD_JS = r"""(() => {
     } else if (!on && el) { el.remove(); el = null; }
   };
   const tick = async () => {
+    if (window.__TM_UNINSTALLED__) { show(false); return; }
     try {
       const r = await fetch('/api/health', { cache: 'no-store' });
+      if (window.__TM_UNINSTALLED__) { show(false); return; }
       const h = await r.json();
       const sig = h.pid + ':' + h.code + ':' + h.assets;
       if (base === null) base = sig;
@@ -197,9 +202,11 @@ LIVE_RELOAD_JS = r"""(() => {
       if (down) { show(false); }
       down = 0;
     } catch (e) {
+      if (window.__TM_UNINSTALLED__) { show(false); return; }
       down++;
       if (down >= 2) show(true);
     }
+    if (window.__TM_UNINSTALLED__) { show(false); return; }
     setTimeout(tick, down ? 2000 : 4000);
   };
   setTimeout(tick, 1500);
@@ -6701,6 +6708,290 @@ def _nelder_mead(
     return min(simplex, key=lambda item: item[0])[1]
 
 
+# ── Self-uninstall ───────────────────────────────────────────────────────────
+UNINSTALL_CONFIRMATION = "UNINSTALL"
+UNINSTALL_SENTINEL_FILES = ("server.py", "index.html", "launch_app.pyw")
+UNINSTALL_BROWSER_KEYS = (
+    "ag_lang",
+    "ag_ui_theme",
+    "tm_tab_order",
+    "tm_active_tab",
+    "tm_cross_metric",
+    "tm_instance_id",
+)
+UNINSTALL_PRESERVED = ("~/.gemini", "~/.codex", "~/.claude")
+
+
+def _system_desktop_dir() -> Path:
+    """The real Desktop folder; it can be redirected away from the home directory on Windows."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(0, 0x0000, 0, 0, buf) == 0 and buf.value:
+                return Path(buf.value)
+        except Exception:
+            pass
+    return Path.home() / "Desktop"
+
+
+def _desktop_shortcut_path() -> Path | None:
+    """Desktop shortcut created by the installer (Windows only)."""
+    if sys.platform != "win32":
+        return None
+    override = os.environ.get("TOKEN_MONITOR_DESKTOP_DIR")
+    desk = Path(override).resolve() if override else _system_desktop_dir().resolve()
+    return desk / "Token Monitor.lnk"
+
+
+def _validate_uninstall_app_dir(
+    app_dir: Path,
+    extra_protected: tuple[Path, ...] | list[Path] = (),
+) -> tuple[bool, str]:
+    """Allow deletion only for a real Token Monitor folder that holds no system or user folder."""
+    try:
+        if app_dir.is_symlink():
+            return False, "Refusing to uninstall: application directory is a symbolic link"
+        target = app_dir.resolve()
+        home = Path.home().resolve()
+        if target == target.parent:
+            return False, "Refusing to uninstall: application directory is a filesystem root"
+        protected = [home, home / "Desktop", _system_desktop_dir(), Path(tempfile.gettempdir())]
+        protected += [home / name for name in (".gemini", ".codex", ".claude")]
+        protected.extend(extra_protected)
+        for var in (
+            "TOKEN_MONITOR_DESKTOP_DIR",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "WINDIR",
+            "SYSTEMROOT",
+        ):
+            val = os.environ.get(var)
+            if val:
+                protected.append(Path(val))
+        for folder in protected:
+            resolved = folder.resolve()
+            if target == resolved or target in resolved.parents:
+                return False, f"Refusing to uninstall: application directory is or contains a protected folder ({resolved})"
+        missing = [name for name in UNINSTALL_SENTINEL_FILES if not (target / name).is_file()]
+    except (OSError, RuntimeError) as exc:
+        return False, f"Refusing to uninstall: application directory could not be verified ({exc})"
+    if missing:
+        return False, f"Refusing to uninstall: not a Token Monitor directory (missing {', '.join(missing)})"
+    return True, ""
+
+
+def _detect_supervisor_parent_pid() -> int | None:
+    """PID of the parent process, only when it is the launch_app.pyw supervisor."""
+    ppid = os.getppid()
+    if ppid <= 1:
+        return None
+    try:
+        if sys.platform == "win32":
+            cmdline = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={ppid}').CommandLine",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=8, stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+        elif sys.platform.startswith("linux"):
+            cmdline = Path(f"/proc/{ppid}/cmdline").read_bytes().decode("utf-8", "replace")
+        else:
+            cmdline = subprocess.run(
+                ["ps", "-ww", "-p", str(ppid), "-o", "command="],
+                capture_output=True, text=True, errors="replace", timeout=8, stdin=subprocess.DEVNULL,
+            ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return ppid if "launch_app.pyw" in (cmdline or "") else None
+
+
+def _ps_literal(val: Any) -> str:
+    """Single-quoted PowerShell literal. PowerShell also treats typographic quotes as delimiters."""
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", str(val)) + "'"
+
+
+def _build_windows_uninstall_script(
+    app_dir: Path,
+    shortcuts: list[Path],
+    server_pid: int,
+    supervisor_pid: int | None,
+    ps1_path: Path,
+) -> str:
+    """Return the .ps1 cleanup script. Pure text builder, usable on any OS."""
+    pids = ", ".join(str(int(p)) for p in (server_pid, supervisor_pid) if p)
+    links = ", ".join(_ps_literal(p) for p in shortcuts)
+    ps1 = f"""$ErrorActionPreference = 'SilentlyContinue'
+$appDir = {_ps_literal(app_dir)}
+$selfScript = {_ps_literal(ps1_path)}
+$shortcuts = @({links})
+$waitPids = @({pids})
+
+$deadline = (Get-Date).AddSeconds(20)
+foreach ($procId in $waitPids) {{
+    while ((Get-Process -Id $procId -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {{
+        Start-Sleep -Milliseconds 200
+    }}
+    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {{
+        Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+        exit 1
+    }}
+}}
+
+if (Test-Path -LiteralPath $appDir) {{
+    try {{
+        $appItem = Get-Item -LiteralPath $appDir -Force -ErrorAction Stop
+    }} catch {{
+        Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+        exit 1
+    }}
+    if (($appItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{
+        Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+        exit 1
+    }}
+}}
+
+foreach ($item in $shortcuts) {{
+    if (Test-Path -LiteralPath $item) {{
+        Remove-Item -LiteralPath $item -Force -ErrorAction SilentlyContinue
+    }}
+}}
+
+# Clears ReadOnly flags. Reparse points are removed as links and never traversed; fail closed on enumeration errors.
+function Clear-AppTree([string]$dir) {{
+    if (-not (Test-Path -LiteralPath $dir)) {{ return $true }}
+    $ok = $true
+    try {{
+        $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop)
+    }} catch {{
+        return $false
+    }}
+    foreach ($child in $children) {{
+        if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{
+            try {{ $child.Delete() }} catch {{ $ok = $false }}
+            if (Test-Path -LiteralPath $child.FullName) {{ $ok = $false }}
+        }} else {{
+            try {{ $child.Attributes = $child.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) }} catch {{ }}
+            if ($child.PSIsContainer) {{
+                if (-not (Clear-AppTree $child.FullName)) {{ $ok = $false }}
+            }}
+        }}
+    }}
+    return $ok
+}}
+
+for ($attempt = 0; $attempt -lt 40; $attempt++) {{
+    if (-not (Test-Path -LiteralPath $appDir)) {{ break }}
+    if (-not (Clear-AppTree $appDir)) {{
+        Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+        exit 1
+    }}
+    Remove-Item -LiteralPath $appDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $appDir)) {{ break }}
+    Start-Sleep -Milliseconds 500
+}}
+
+Remove-Item -LiteralPath $selfScript -Force -ErrorAction SilentlyContinue
+"""
+    return ps1.replace("\n", "\r\n")
+
+
+def _build_posix_uninstall_script(
+    app_dir: Path,
+    shortcuts: list[Path],
+    server_pid: int,
+    supervisor_pid: int | None,
+    script_path: Path,
+) -> str:
+    """Return the /bin/sh cleanup script. Pure text builder, usable on any OS."""
+    pids = " ".join(str(int(p)) for p in (server_pid, supervisor_pid) if p)
+    removals = "\n".join(f"rm -f {shlex.quote(str(p))}" for p in shortcuts) or ":"
+    return f"""#!/bin/sh
+# {script_path.name}: one-shot cleanup
+trap '' HUP
+APP_DIR={shlex.quote(str(app_dir))}
+
+waited=0
+for wait_pid in {pids}; do
+    while kill -0 "$wait_pid" 2>/dev/null && [ "$waited" -lt 100 ]; do
+        sleep 0.2
+        waited=$((waited + 1))
+    done
+    if kill -0 "$wait_pid" 2>/dev/null; then
+        rm -f "$0"
+        exit 1
+    fi
+done
+
+if [ -L "$APP_DIR" ]; then
+    rm -f "$0"
+    exit 1
+fi
+
+{removals}
+
+attempt=0
+while [ -e "$APP_DIR" ] && [ "$attempt" -lt 40 ]; do
+    chmod -R u+w "$APP_DIR" 2>/dev/null
+    rm -rf "$APP_DIR" 2>/dev/null
+    [ -e "$APP_DIR" ] || break
+    sleep 0.5
+    attempt=$((attempt + 1))
+done
+
+rm -f "$0"
+"""
+
+
+def _write_new_private_file(path: Path, data: bytes) -> None:
+    """Create a file that must not exist yet; the temp folder may be shared with other users."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags, 0o700), "wb") as f:
+        f.write(data)
+
+
+def _launch_uninstall_script(script_path: Path) -> None:
+    """Start the cleanup script detached, so that it outlives this process."""
+    common: dict[str, Any] = {
+        "cwd": tempfile.gettempdir(),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        # CREATE_NO_WINDOW + CREATE_NEW_PROCESS_GROUP detaches cleanly with no console flash;
+        # combining DETACHED_PROCESS with CREATE_NO_WINDOW causes Windows PowerShell 5.1 to exit silently.
+        flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+        sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        ps_exe = str(Path(sys_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+        subprocess.Popen(
+            [
+                ps_exe,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(script_path),
+            ],
+            creationflags=flags,
+            **common,
+        )
+    else:
+        subprocess.Popen(["/bin/sh", str(script_path)], start_new_session=True, **common)
+
+
 class MonitorEngine:
     """Combines ConversationService API + incremental transcript.jsonl tailing."""
 
@@ -7048,6 +7339,7 @@ class MonitorEngine:
     def _default_accounts_cfg(self) -> dict[str, Any]:
         now = time.time()
         return {
+            "instance_id": uuid.uuid4().hex,
             "activeAccountId": "acc-1",
             "uiTheme": DEFAULT_UI_THEME,
             "uiLang": DEFAULT_UI_LANG,
@@ -7228,6 +7520,7 @@ class MonitorEngine:
 
     def _load_accounts_cfg(self) -> dict[str, Any]:
         self._accounts_load_failed = False
+        self._instance_id_persisted = True
         existed = self.accounts_file.exists()
         if existed:
             try:
@@ -7270,8 +7563,17 @@ class MonitorEngine:
                     if not isinstance(data.get("autoStart"), bool):
                         data["autoStart"] = True
                     self._ensure_v3_defaults(data)
-                    if self._upgrade_legacy_ag_defaults(data):
-                        self._save_accounts_cfg(data)
+                    changed = self._upgrade_legacy_ag_defaults(data)
+                    iid = data.get("instance_id")
+                    iid_backfilled = False
+                    if not isinstance(iid, str) or not iid.strip():
+                        data["instance_id"] = uuid.uuid4().hex
+                        changed = True
+                        iid_backfilled = True
+                    if changed:
+                        saved = self._save_accounts_cfg(data)
+                        if iid_backfilled and not saved:
+                            self._instance_id_persisted = False
                     return data
                 self._accounts_load_failed = True
                 print(
@@ -7288,8 +7590,20 @@ class MonitorEngine:
                 )
         cfg = self._default_accounts_cfg()
         if not existed:
-            self._save_accounts_cfg(cfg)
+            if not self._save_accounts_cfg(cfg):
+                self._instance_id_persisted = False
         return cfg
+
+    def get_instance_id(self) -> str:
+        """Identity of this installation; a new value tells the page to drop its old browser state.
+
+        Empty while accounts.json is unreadable or could not be persisted: an unpersisted ID would
+        change on every start and look like a reinstall each time.
+        """
+        with self._lock:
+            if getattr(self, "_accounts_load_failed", False) or not getattr(self, "_instance_id_persisted", True):
+                return ""
+            return str(self._accounts_cfg.get("instance_id") or "")
 
     def _save_accounts_cfg(self, cfg: dict[str, Any]) -> bool:
         if getattr(self, "_accounts_load_failed", False):
@@ -8670,6 +8984,9 @@ class MonitorEngine:
     @staticmethod
     def _autostart_entry_path() -> Path | None:
         if sys.platform == "win32":
+            override = os.environ.get("TOKEN_MONITOR_STARTUP_DIR")
+            if override:
+                return Path(override).resolve() / "Antigravity Live Monitor.lnk"
             appdata = os.environ.get("APPDATA")
             if not appdata:
                 return None
@@ -8683,9 +9000,13 @@ class MonitorEngine:
                 / "Antigravity Live Monitor.lnk"
             )
         if sys.platform == "darwin":
-            return Path.home() / "Library" / "LaunchAgents" / "com.antigravity.livemonitor.plist"
+            override = os.environ.get("TOKEN_MONITOR_LAUNCHAGENTS_DIR")
+            agents = Path(override).resolve() if override else Path.home() / "Library" / "LaunchAgents"
+            return agents / "com.antigravity.livemonitor.plist"
         if sys.platform.startswith("linux"):
-            return Path.home() / ".config" / "autostart" / "antigravity-live-monitor.desktop"
+            override = os.environ.get("TOKEN_MONITOR_AUTOSTART_DIR")
+            autostart = Path(override).resolve() if override else Path.home() / ".config" / "autostart"
+            return autostart / "antigravity-live-monitor.desktop"
         return None
 
     def _apply_os_autostart(self, enabled: bool) -> tuple[bool, str]:
@@ -8827,6 +9148,112 @@ class MonitorEngine:
             self._apply_os_autostart(True)
         elif not enabled and entry_path.exists():
             self._apply_os_autostart(False)
+
+    # ── Self-uninstall ────────────────────────────────────────────────────────
+    def _protected_provider_dirs(self) -> list[Path]:
+        """Effective AI provider data directories (CLI/default/customPath) that must never be deleted."""
+        dirs: list[Path] = []
+        with self._lock:
+            for p in (self.brain_dir, self.codex_dir, self.claude_dir):
+                if isinstance(p, Path):
+                    dirs.append(p)
+            sources = self._accounts_cfg.get("providerSources")
+            if isinstance(sources, dict):
+                for cfg in sources.values():
+                    if isinstance(cfg, dict):
+                        cp = str(cfg.get("customPath") or "").strip()
+                        if cp:
+                            dirs.append(Path(cp).expanduser())
+        return dirs
+
+    def _uninstall_shortcuts(self) -> list[Path]:
+        return [
+            p for p in (_desktop_shortcut_path(), self._autostart_entry_path())
+            if p is not None and not p.is_symlink()
+        ]
+
+    @staticmethod
+    def _path_inside_app_dir(path: Path, app_dir: Path) -> bool:
+        """True only when path is a non-symlink location strictly inside app_dir."""
+        try:
+            if path.is_symlink():
+                return False
+            resolved = path.resolve()
+            return resolved != app_dir and app_dir in resolved.parents
+        except OSError:
+            return False
+
+    def _uninstall_data_files(self) -> list[Path]:
+        """Data files inside the app folder; externally configured CLI files are preserved."""
+        app_dir = APP_DIR.resolve()
+        return [
+            p for p in (self.accounts_file, self.turns_history_file)
+            if self._path_inside_app_dir(p, app_dir)
+        ]
+
+    def get_uninstall_info(self) -> dict[str, Any]:
+        """GET /api/settings/uninstall-info — Exactly what an uninstall removes and keeps."""
+        app_dir = APP_DIR.resolve()
+        return {
+            "ok": True,
+            "app_dir": str(app_dir),
+            "instance_id": self.get_instance_id(),
+            "platform": sys.platform,
+            "will_remove": {
+                "app_dir": str(app_dir),
+                "data_files": [str(p) for p in (*self._uninstall_data_files(), app_dir / "logs")],
+                "shortcuts": [str(p) for p in self._uninstall_shortcuts()],
+                "browser_storage": list(UNINSTALL_BROWSER_KEYS),
+            },
+            "will_preserve": list(UNINSTALL_PRESERVED),
+        }
+
+    def prepare_uninstall(self, app_dir: Path) -> Path:
+        """Disable autostart and write the one-shot cleanup script; returns the script to launch.
+
+        Raises OSError when the script cannot be written; nothing has been removed in that case.
+        """
+        targets = self._uninstall_shortcuts()
+        supervisor_pid = _detect_supervisor_parent_pid()
+        base = Path(tempfile.gettempdir()).resolve() / f"tm-uninstall-{uuid.uuid4().hex[:8]}"
+        if sys.platform == "win32":
+            script_path = base.with_suffix(".ps1")
+            ps1 = _build_windows_uninstall_script(
+                app_dir, targets, os.getpid(), supervisor_pid, script_path
+            )
+            # Windows PowerShell 5.1 reads a script as UTF-8 only when it starts with a BOM.
+            _write_new_private_file(script_path, ps1.encode("utf-8-sig"))
+        else:
+            script_path = base.with_suffix(".sh")
+            script = _build_posix_uninstall_script(app_dir, targets, os.getpid(), supervisor_pid, script_path)
+            _write_new_private_file(script_path, os.fsencode(script))
+        self._apply_os_autostart(False)
+        return script_path
+
+    def finish_uninstall(self, app_dir: Path, script_path: Path) -> None:
+        """Launch the cleanup, tell the supervisor to stop, and exit."""
+        time.sleep(0.4)
+        try:
+            _launch_uninstall_script(script_path)
+        except OSError as exc:
+            # Without the cleanup script an exit would only leave a dead, half-removed app behind.
+            print(f"[WARN] Uninstall cleanup could not be started: {exc}", file=sys.stderr, flush=True)
+            try:
+                script_path.unlink()
+            except OSError:
+                pass
+            return
+        # Written after the launch: the supervisor kills this process as soon as it sees the flag.
+        try:
+            logs = app_dir / "logs"
+            stop_file = logs / f"supervisor-{self.port}.stop"
+            if not logs.is_symlink():
+                logs.mkdir(parents=True, exist_ok=True)
+                if not logs.is_symlink() and not stop_file.is_symlink():
+                    stop_file.write_text("uninstall", encoding="utf-8")
+        except OSError:
+            pass
+        os._exit(0)
 
     def _account_for_epoch(self, ep: float) -> str:
         switches = self._accounts_cfg.get("switches") or []
@@ -11885,6 +12312,7 @@ class MonitorEngine:
 
             snap = {
                 "appTitle": "Token Monitor",
+                "instance_id": self.get_instance_id(),
                 "serverTime": datetime.now(timezone.utc).isoformat(),
                 "serverEpoch": now,
                 "mode": "hybrid" if self._api_ok else "disk",
@@ -12159,6 +12587,7 @@ def make_handler(engine: MonitorEngine):
     provider_skins_dir = (themes_dir / "provider-skins").resolve()
     drafts_dir = (APP_DIR / "drafts").resolve()
     drafts_v2_dir = (APP_DIR / "drafts-v2").resolve()
+    uninstall_gate = threading.Lock()
 
     class MonitorHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -12449,6 +12878,7 @@ def make_handler(engine: MonitorEngine):
                         "uiTheme": engine.get_ui_theme(),
                         "uiLang": engine.get_ui_lang(),
                         "autoStart": engine.get_autostart_status().get("enabled", True),
+                        "instance_id": engine.get_instance_id(),
                         "themes": UI_THEMES,
                     }
                 )
@@ -12476,6 +12906,10 @@ def make_handler(engine: MonitorEngine):
 
             if path == "/api/settings/providers":
                 self._send_json(engine.get_provider_settings())
+                return
+
+            if path == "/api/settings/uninstall-info":
+                self._send_json(engine.get_uninstall_info())
                 return
 
             if path.startswith("/assets/"):
@@ -13065,6 +13499,57 @@ def make_handler(engine: MonitorEngine):
             if path == "/api/settings/providers":
                 res = engine.set_provider_settings(payload)
                 self._send_json(res, status=200 if res.get("ok") else 400)
+                return
+
+            if path == "/api/settings/uninstall":
+                peer_ip = self.client_address[0] if self.client_address else ""
+                if peer_ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                    self._send_json(
+                        {"ok": False, "error": "Uninstall is only allowed from loopback"}, status=403
+                    )
+                    return
+                if payload.get("confirm") != UNINSTALL_CONFIRMATION:
+                    self._send_json(
+                        {"ok": False, "error": "Confirmation string 'UNINSTALL' is required"}, status=400
+                    )
+                    return
+                ok, err = _validate_uninstall_app_dir(
+                    APP_DIR, extra_protected=engine._protected_provider_dirs()
+                )
+                if not ok:
+                    self._send_json({"ok": False, "error": err}, status=403)
+                    return
+                app_dir = APP_DIR.resolve()
+                if not uninstall_gate.acquire(blocking=False):
+                    self._send_json({"ok": False, "error": "Uninstall is already in progress"}, status=409)
+                    return
+                try:
+                    script_path = engine.prepare_uninstall(app_dir)
+                except Exception as exc:
+                    uninstall_gate.release()
+                    self._send_json({"ok": False, "error": f"Uninstall could not be prepared: {exc}"}, status=500)
+                    return
+
+                def _finish() -> None:
+                    try:
+                        engine.finish_uninstall(app_dir, script_path)
+                    finally:
+                        uninstall_gate.release()  # reached only when the cleanup could not be started
+
+                self.close_connection = True
+                try:
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "scheduled": True,
+                            "app_dir": str(app_dir),
+                            "message": "Uninstall scheduled; server shutting down.",
+                        },
+                        extra_headers={"Connection": "close"},
+                    )
+                    self.wfile.flush()
+                finally:
+                    threading.Thread(target=_finish, name="monitor-uninstall", daemon=True).start()
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
